@@ -1,62 +1,148 @@
 name: Build Android APK
 
 on:
-  push:
-    branches: [ "main" ]
-  workflow_dispatch:
+push:
+branches: ["main"]
+workflow_dispatch:
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
+build:
+runs-on: ubuntu-latest
 
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+steps:
+  # 1. Checkout repository
+  - name: Checkout repository
+    uses: actions/checkout@v4
 
-      - name: Set up Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
+  # 2. Setup Java 17
+  - name: Set up Java
+    uses: actions/setup-java@v4
+    with:
+      distribution: temurin
+      java-version: "17"
 
-      - name: Set up Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          flutter-version: '3.24.0'
-          channel: 'stable'
+  # 3. Setup Flutter
+  - name: Set up Flutter
+    uses: subosito/flutter-action@v2
+    with:
+      flutter-version: "3.24.0"
+      channel: stable
+      cache: true
 
-      - name: Ensure Android project files exist
-        run: |
-          if [ ! -d "android" ]; then
-            cp pubspec.yaml /tmp/pubspec.yaml.bak
-            cp lib/main.dart /tmp/main.dart.bak
-            flutter create --platforms=android --project-name calc_vault_proto .
-            cp /tmp/pubspec.yaml.bak pubspec.yaml
-            mkdir -p lib
-            cp /tmp/main.dart.bak lib/main.dart
-          fi
+  # 4. Create Android folder if missing
+  - name: Ensure Android project files exist
+    run: |
+      if [ ! -d "android" ]; then
+        cp pubspec.yaml /tmp/pubspec.yaml.bak
+        cp lib/main.dart /tmp/main.dart.bak
 
-      - name: Update Kotlin Gradle plugin version
-        run: |
-          if [ -f "android/settings.gradle" ]; then
-            sed -i 's/org.jetbrains.kotlin.android" version "[0-9.]*"/org.jetbrains.kotlin.android" version "1.9.24"/g' android/settings.gradle
-          fi
-          if [ -f "android/settings.gradle.kts" ]; then
-            sed -i 's/org.jetbrains.kotlin.android" version "[0-9.]*"/org.jetbrains.kotlin.android" version "1.9.24"/g' android/settings.gradle.kts
-          fi
-          if [ -f "android/build.gradle" ]; then
-            sed -i "s/ext.kotlin_version = '[^']*'/ext.kotlin_version = '1.9.24'/g" android/build.gradle
-            sed -i 's/ext.kotlin_version = "[^"]*"/ext.kotlin_version = "1.9.24"/g' android/build.gradle
-          fi
+        flutter create --platforms=android --project-name calc_vault_proto .
 
-      - name: Install dependencies
-        run: flutter pub get
+        cp /tmp/pubspec.yaml.bak pubspec.yaml
+        mkdir -p lib
+        cp /tmp/main.dart.bak lib/main.dart
+      fi
 
-      - name: Build release APK
-        run: flutter build apk --release
+  # 5. Setup Android SDK
+  - name: Set up Android SDK
+    uses: android-actions/setup-android@v3
 
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: calc-vault-prototype-apk
-          path: build/app/outputs/flutter-apk/app-release.apk
+  # 6. Install Android SDK 35
+  - name: Install Android SDK packages
+    run: |
+      sdkmanager "platforms;android-35" \
+                 "build-tools;35.0.0" \
+                 "platform-tools"
+
+  # 7. Update Kotlin Gradle plugin
+  - name: Update Kotlin Gradle plugin version
+    run: |
+      python3 - <<'PY'
+      from pathlib import Path
+      import re
+
+      files = [
+          Path("android/settings.gradle"),
+          Path("android/settings.gradle.kts"),
+      ]
+
+      for path in files:
+          if path.exists():
+              text = path.read_text()
+              text = re.sub(
+                  r'(org\.jetbrains\.kotlin\.android"\s+version\s+")[^"]+(")',
+                  r'\g<1>1.9.24\2',
+                  text
+              )
+              path.write_text(text)
+
+      path = Path("android/build.gradle")
+      if path.exists():
+          text = path.read_text()
+          text = re.sub(
+              r"(ext\.kotlin_version\s*=\s*)['\"][^'\"]+['\"]",
+              r"\g<1>'1.9.24'",
+              text
+          )
+          path.write_text(text)
+      PY
+
+  # 8. Set compileSdk to 35
+  - name: Update Android compileSdk
+    run: |
+      python3 - <<'PY'
+      from pathlib import Path
+      import re
+
+      path = Path("android/app/build.gradle")
+
+      if not path.exists():
+          path = Path("android/app/build.gradle.kts")
+
+      if not path.exists():
+          raise SystemExit("Android app Gradle file not found!")
+
+      text = path.read_text()
+
+      pattern = r'^(\s*compileSdk(?:Version)?\s*(?:=\s*)?)(?:flutter\.compileSdkVersion|\d+)'
+
+      updated, count = re.subn(
+          pattern,
+          lambda m: m.group(1) + "35",
+          text,
+          count=1,
+          flags=re.MULTILINE
+      )
+
+      if count == 0:
+          raise SystemExit("Could not find compileSdk declaration!")
+
+      path.write_text(updated)
+      print("compileSdk successfully updated to 35")
+      PY
+
+  # 9. Check Dart syntax issue
+  - name: Check main.dart
+    run: |
+      if grep -nF 'final List> _messages' lib/main.dart; then
+        echo "ERROR: Fix the List declaration in lib/main.dart"
+        echo "Use: final List<Map<String, dynamic>> _messages = ["
+        exit 1
+      fi
+
+  # 10. Install Flutter dependencies
+  - name: Install dependencies
+    run: flutter pub get
+
+  # 11. Build release APK
+  - name: Build release APK
+    run: flutter build apk --release
+
+  # 12. Upload APK
+  - name: Upload APK artifact
+    uses: actions/upload-artifact@v4
+    with:
+      name: calc-vault-prototype-apk
+      path: build/app/outputs/flutter-apk/app-release.apk
+      if-no-files-found: error
+      retention-days: 14
